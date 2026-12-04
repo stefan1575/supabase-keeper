@@ -1,0 +1,65 @@
+name: Supabase keeper
+
+# Restores and keeps active every project in Stefan's Supabase account (README.md).
+# A failed run opens one issue assigned to Stefan; the next run that keeps every project closes it.
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency: supabase-keeper
+
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  TITLE: Supabase keeper failed
+
+defaults:
+  run:
+    # Named, bash runs with pipefail, so `keeper.mjs | tee` fails when the keeper does.
+    shell: bash
+
+jobs:
+  keep:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: lts/*
+      - name: Restore and keep active every project
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: node keeper.mjs 2>&1 | tee report.md
+      - name: Report
+        if: always()
+        run: |
+          [ -f report.md ] || echo "The run failed before the keeper started." > report.md
+          cat report.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Tell Stefan
+        if: failure()
+        run: |
+          open=$(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number")
+          [ -n "$open" ] && exit 0
+          { cat report.md; echo; echo "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"; } > body.md
+          gh issue create --title "$TITLE" --assignee "$GITHUB_REPOSITORY_OWNER" --body-file body.md
+      - name: Close the issue once every project is kept
+        if: success()
+        run: |
+          for number in $(gh issue list --state open --search "in:title \"$TITLE\"" --json number,title --jq ".[] | select(.title == \"$TITLE\") | .number"); do
+            gh issue close "$number" --comment "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID kept every project."
+          done
+      # GitHub turns off scheduled workflows in a public repo after 60 days with no activity.
+      - name: Keep the schedule on
+        if: always() && github.ref == 'refs/heads/main'
+        run: |
+          [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -lt $(( 30 * 86400 )) ] && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "Keep the daily schedule on: no commit in 30 days"
+          git push
